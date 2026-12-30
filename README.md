@@ -1,145 +1,89 @@
 # Smart Stamp SaaS Solution
 
-智慧印章 SaaS 解決方案 - 三個獨立專案架構
+給想把實體印章用於線上驗證的網站：印章底部的 5 個觸點壓在觸控螢幕上，系統以觸點的相對位置辨識是哪一枚印章，並回傳可驗證的簽章結果。包含驗證伺服器、管理後台、網頁 SDK 與示範網站。
 
-## 專案結構
-
-```
-Smart-Stamp-SaaS-Solution/
-├── stamp-server/      # [核心] 驗證伺服器 (對外 API, 唯讀權限, 簽章)
-├── manager/           # [後台] 管理端系統 (CRUD, 印章校正, 完整權限)
-│   ├── backend/       # FastAPI 後端
-│   └── frontend/      # Vue3 前端
-├── customer/          # [客戶] 前端 SDK 與範例程式
-│   ├── sdk/           # TypeScript SDK
-│   └── demo/          # 範例程式
-├── database/          # 資料庫初始化腳本
-└── MVP.md             # 開發規格書
-```
+> **目前狀態：原型。** 各元件可以個別執行，但從登錄印章到 SDK 驗證的完整流程還走不通，原因見[限制](#限制)。尚未以實體印章驗證，也未經公開部署審查。
 
 ## 快速開始
 
-### 方式一：使用自動安裝腳本（推薦）
+腳本以 Ubuntu 為對象，會用 `sudo apt` 安裝 MariaDB、Node.js 與 Python 3.13：
 
 ```bash
-# 1. 安裝所有系統依賴並建立虛擬環境
+git clone https://github.com/JW-Albert/Smart-Stamp-SaaS-Solution.git && cd Smart-Stamp-SaaS-Solution
 ./scripts/install.sh
-
-# 2. 快速設定資料庫（包含製表和權限）
-./scripts/quick_setup.sh <mysql_root_password>
-
-# 3. 生成 RS256 密鑰對
+stamp-server/venv/bin/pip install greenlet
+sudo mysql < database/init.sql
 ./scripts/generate_keys.sh
+./scripts/start_all.sh
 ```
 
-### 方式二：手動安裝
+第二行補上 `requirements.txt` 漏列的套件，少了它驗證伺服器無法啟動。
 
-#### 1. 資料庫初始化
+| 服務 | 網址 |
+| --- | --- |
+| 管理後台 | <http://localhost:3000> |
+| 示範網站 | <http://localhost:3001> |
+| 驗證伺服器 | <http://localhost:8000/docs> |
+| 管理後台 API | <http://localhost:8001/docs> |
 
-```bash
-# 使用完整初始化腳本
-cd database
-mysql -u root -p < init.sql
+接著在後台登錄印章、建立客戶並綁定兩者，再把客戶的 API Key 寫入 `customer/demo/.env`，步驟見[部署說明](docs/deployment.md#串接示範網站)。停止服務用 `./scripts/stop_all.sh`。
 
-# 或使用快速製表腳本
-mysql -u root -p < scripts/setup_tables.sql
-mysql -u root -p < scripts/setup_users.sql
+以模擬資料測試：在 Python 3.11 上以 FastAPI 測試用戶端搭配 SQLite，測過驗證伺服器與管理後台 API；管理後台前端已完成 `npm run build`。上方的安裝腳本、MariaDB 與瀏覽器操作尚未驗證。
+
+## 架構
+
+```mermaid
+flowchart LR
+    P[實體印章] --> K[客戶網頁<br/>SDK]
+    K -->|5 點座標| B[客戶後端<br/>customer/demo]
+    B -->|API Key 與座標| V[驗證伺服器<br/>stamp-server]
+    V -->|RS256 JWT| B
+    V -->|讀取印章與權限| C[(stamp_core_db)]
+    V -->|寫入紀錄| L[(app_business_db)]
+    M[管理後台<br/>manager] -->|登錄印章、客戶、權限| C
 ```
 
-### 2. 啟動核心驗證伺服器
+| 目錄 | 用途 |
+| --- | --- |
+| `stamp-server/` | 比對指紋並簽發 JWT |
+| `manager/` | 管理後台的前端與後端 |
+| `customer/` | 網頁 SDK 與示範網站 |
+| `database/`、`scripts/` | 建表、安裝與啟停腳本 |
 
-```bash
-cd stamp-server
-pip install -r requirements.txt
-# 設定 .env 檔案
-python -m app.main
-```
+## 關鍵設計決策
 
-### 3. 啟動管理後台
+**以觸點到質心的距離比例當作指紋**
+- 問題：每次蓋印的位置、角度與螢幕解析度都不同，不能直接比對座標。
+- 選擇：計算 5 點到質心的距離，除以最大值後排序，得到不受平移、旋轉與等比縮放影響的 5 個數值。
+- 代價：沒有保留角度資訊，不同的觸點排列可能得到相同的指紋。
 
-**後端：**
-```bash
-cd manager/backend
-pip install -r requirements.txt
-# 設定 .env 檔案
-python -m app.main
-```
+**驗證結果以 RS256 JWT 回傳**
+- 問題：客戶後端需要確認結果確實來自驗證伺服器。
+- 選擇：伺服器以私鑰簽章，客戶只需持有公鑰即可驗證，效期 60 分鐘。
+- 代價：需要管理金鑰；未設定私鑰時伺服器每次啟動都會產生新的，先前發出的公鑰隨之失效。
 
-**前端：**
-```bash
-cd manager/frontend
-npm install
-npm run dev
-```
+**驗證與管理使用不同的服務和資料庫帳號**
+- 問題：驗證伺服器面對客戶流量，不應有能力修改印章資料。
+- 選擇：驗證端的帳號對印章資料只能讀，對紀錄只能新增；管理端才有完整權限。
+- 代價：要維護兩個後端，指紋計算程式也各有一份，修改時必須同步。
 
-### 4. 測試客戶端 SDK
+## 限制
 
-```bash
-cd customer/demo
-npm install
-npm start
-# 開啟 index.html 進行測試
-```
+- **登錄與驗證的座標基準不同。** 後台登錄時送出像素座標，SDK 則把 x 與 y 分別除以區域的寬與高。區域不是正方形時形狀會變形：以同一組點、1200×500 的區域測試，伺服器回 400 指紋不匹配；兩邊都用像素座標則驗證成功。
+- **SDK 無法建置。** `npm run build` 會停在 TypeScript 錯誤，因為 `src/index.ts` 匯入了不存在的具名匯出 `createSmartStamp`。示範網站使用另一份 JavaScript 版本，不受影響。
+- **示範後端缺少公鑰時會直接結束**，而不是如訊息所說略過 JWT 驗證，請先執行 `generate_keys.sh`。
+- **內建的測試印章無法通過驗證。** 它們的指紋最大值不是 1，實際計算不可能產生這種結果，請從後台重新登錄。
+- 需要能同時辨識 5 個觸點的裝置。
+- API Key 無效或沒有任何印章權限的請求不會寫入驗證紀錄。
+- 沒有自動化測試。
 
-## 專案說明
+## 文件
 
-### stamp-server（核心驗證伺服器）
-
-- **職責**：驗證印章有效性
-- **技術**：Python 3.13, FastAPI, SQLAlchemy, MariaDB, PyJWT (RS256)
-- **權限**：只讀（印章表）+ 只寫（日誌表）
-- **API**：`POST /api/v1/verify`
-
-詳細說明請參考 [stamp-server/README.md](./stamp-server/README.md)
-
-### manager（管理端系統）
-
-- **職責**：印章校正、客戶管理、權限管理
-- **技術**：
-  - 後端：Python FastAPI
-  - 前端：Vue 3 + Vite + Ant Design Vue
-- **權限**：完整 CRUD 權限
-
-詳細說明請參考：
-- [manager/backend/README.md](./manager/backend/README.md)
-- [manager/frontend/README.md](./manager/frontend/README.md)
-
-### customer（客戶端 SDK）
-
-- **職責**：提供給客戶的整合包
-- **技術**：TypeScript, Vite (Library Mode)
-- **功能**：觸控採集、座標正規化
-
-詳細說明請參考 [customer/README.md](./customer/README.md)
-
-## 系統流程
-
-1. **印章校正**（管理後台）：
-   - 管理員使用 5 指觸控記錄印章
-   - 系統計算指紋並存入資料庫
-
-2. **客戶註冊**（管理後台）：
-   - 建立客戶並生成 API Key
-   - 綁定客戶與印章權限
-
-3. **印章驗證**（客戶端）：
-   - 客戶使用 SDK 採集 5 點觸控
-   - 座標傳送到客戶後端
-   - 客戶後端轉發到 `stamp-server`
-   - `stamp-server` 驗證並簽發 JWT
-   - 客戶後端驗證 JWT 簽章
-
-## 安全性
-
-- **最小權限原則**：驗證伺服器只有只讀/只寫權限
-- **非對稱加密**：使用 RS256 簽署 JWT
-- **API Key 驗證**：所有請求需提供有效的 API Key
-- **日誌記錄**：所有驗證請求都記錄日誌
-
-## 開發規範
-
-請參考 [MVP.md](./MVP.md) 了解詳細的開發規格與架構設計。
+- [架構與指紋計算](docs/architecture.md)
+- [安裝與部署](docs/deployment.md)
+- [API](docs/api.md)
+- [SDK 與客戶端整合](docs/sdk.md)
 
 ## 授權
 
-請參考 [LICENSE](./LICENSE) 檔案。
+[MIT](LICENSE)
